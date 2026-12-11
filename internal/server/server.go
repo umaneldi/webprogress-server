@@ -11,7 +11,7 @@ import (
 	"encoding/json"
 	"html/template"
 	"io/fs"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
@@ -81,6 +81,7 @@ func New(cfg *config.Settings, store *storage.Store, hub *bus.Hub, a *auth.Auth)
 func assetHash(name string) string {
 	b, err := staticFS.ReadFile(name)
 	if err != nil {
+		slog.Warn("asset hash failed", "asset", name, "err", err)
 		return Version
 	}
 	sum := sha256.Sum256(b)
@@ -99,7 +100,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /auth", s.auth.Callback)
 	mux.HandleFunc("GET /logout", s.auth.Logout)
 
-	staticSub, _ := fs.Sub(staticFS, "web/static")
+	staticSub, err := fs.Sub(staticFS, "web/static")
+	if err != nil {
+		slog.Error("static assets unavailable", "err", err)
+	}
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticSub))))
 
 	mux.HandleFunc("GET /{$}", s.handleDashboard)
@@ -117,7 +121,10 @@ func (s *Server) Handler() http.Handler {
 // persisted settings if they have saved any, otherwise the server-wide env
 // defaults. The bool reports whether the config came from persisted settings.
 func (s *Server) effectiveNotify(ctx context.Context, sub string) (notify.Config, bool) {
-	if cfg, ok, err := s.store.GetNotifyConfig(ctx, sub); err == nil && ok {
+	cfg, ok, err := s.store.GetNotifyConfig(ctx, sub)
+	if err != nil {
+		slog.Error("load notification settings failed", "user", sub, "err", err)
+	} else if ok {
 		return cfg, true
 	}
 	return s.cfg.DefaultNotify(), false
@@ -145,6 +152,7 @@ func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	var payload models.ClientPayload
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		slog.Warn("ingest: invalid payload", "remote", clientHost(r), "err", err)
 		http.Error(w, "invalid payload", http.StatusBadRequest)
 		return
 	}
@@ -154,6 +162,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	if !s.auth.NoAuth() {
 		sub, ok := s.store.ResolveToken(r.Context(), payload.Key)
 		if !ok {
+			slog.Warn("ingest: unknown, revoked, or empty token", "remote", clientHost(r))
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -228,11 +237,13 @@ type wsMessage struct {
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	user, ok := s.auth.CurrentUser(r)
 	if !ok {
+		slog.Warn("websocket: unauthorized", "remote", clientHost(r))
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
+		slog.Warn("websocket upgrade failed", "user", user.Sub, "err", err)
 		return
 	}
 	defer conn.Close()
@@ -282,6 +293,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			DeadSeconds:  routed.DeadSeconds,
 		}
 		if err := conn.WriteJSON(msg); err != nil {
+			slog.Warn("websocket write failed", "user", user.Sub, "err", err)
 			return
 		}
 	}
@@ -335,6 +347,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	}
 	tokens, err := s.store.ListTokens(r.Context(), user.Sub)
 	if err != nil {
+		slog.Error("list tokens failed", "user", user.Sub, "err", err)
 		http.Error(w, "cannot list tokens", http.StatusInternalServerError)
 		return
 	}
@@ -350,7 +363,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		NotifyMsg:    s.auth.PopFlash(w, r, "notify_msg"),
 	}
 	if err := s.tmpl.ExecuteTemplate(w, "dashboard.html", data); err != nil {
-		log.Printf("render dashboard: %v", err)
+		slog.Error("render dashboard failed", "err", err)
 	}
 }
 
@@ -366,6 +379,7 @@ func (s *Server) handleTokenCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	plaintext, err := s.store.CreateToken(r.Context(), user.Sub, label)
 	if err != nil {
+		slog.Error("create token failed", "user", user.Sub, "err", err)
 		http.Error(w, "cannot create token", http.StatusInternalServerError)
 		return
 	}
@@ -381,6 +395,7 @@ func (s *Server) handleTokenRevoke(w http.ResponseWriter, r *http.Request) {
 	}
 	if hash := r.FormValue("token_hash"); hash != "" {
 		if err := s.store.RevokeToken(r.Context(), user.Sub, hash); err != nil {
+			slog.Error("revoke token failed", "user", user.Sub, "err", err)
 			http.Error(w, "cannot revoke token", http.StatusInternalServerError)
 			return
 		}
@@ -413,11 +428,13 @@ func (s *Server) handleNotifySave(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg := notifyConfigFromForm(r)
 	if err := cfg.Validate(); err != nil {
+		slog.Warn("invalid notification settings", "user", user.Sub, "err", err)
 		s.auth.Flash(w, r, "notify_msg", "Could not save: "+err.Error())
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}
 	if err := s.store.SaveNotifyConfig(r.Context(), user.Sub, cfg); err != nil {
+		slog.Error("save notification settings failed", "user", user.Sub, "err", err)
 		http.Error(w, "cannot save notification settings", http.StatusInternalServerError)
 		return
 	}
@@ -434,6 +451,7 @@ func (s *Server) handleNotifyReset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.ClearNotifyConfig(r.Context(), user.Sub); err != nil {
+		slog.Error("reset notification settings failed", "user", user.Sub, "err", err)
 		http.Error(w, "cannot reset notification settings", http.StatusInternalServerError)
 		return
 	}
@@ -457,6 +475,7 @@ func (s *Server) handleNotifyTest(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()
 		if err := notify.Send(ctx, nil, cfg, notify.TestMessage()); err != nil {
+			slog.Warn("test notification failed", "user", user.Sub, "err", err)
 			s.auth.Flash(w, r, "notify_msg", "Test failed: "+err.Error())
 		} else {
 			s.auth.Flash(w, r, "notify_msg", "Test notification sent.")
@@ -481,7 +500,7 @@ func Run(noAuth bool) error {
 
 	var a *auth.Auth
 	if noAuth {
-		log.Printf("webprogress: --noauth set; authentication is DISABLED — do not use in production")
+		slog.Warn("--noauth set; authentication is DISABLED — do not use in production")
 		// Record the local user so its tokens and settings persist like any other.
 		if err := store.UpsertUser(context.Background(), auth.NoAuthSub, "local@localhost", "Local (no auth)"); err != nil {
 			return err
@@ -512,8 +531,7 @@ func Run(noAuth bool) error {
 	go dispatcher.Run(context.Background(), hub)
 
 	addr := ":" + Port
-	log.Printf("webprogress server version %s (protocol v%d)", Version, models.ProtocolVersion)
-	log.Printf("webprogress server listening on %s", addr)
+	slog.Info("webprogress server listening", "version", Version, "protocol", models.ProtocolVersion, "addr", addr)
 	return http.ListenAndServe(addr, srv.Handler())
 }
 

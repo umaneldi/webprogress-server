@@ -4,8 +4,10 @@
 package config
 
 import (
+	"errors"
 	"fmt"
-	"log"
+	"io/fs"
+	"log/slog"
 	"os"
 	"strconv"
 	"strings"
@@ -53,7 +55,9 @@ type Settings struct {
 func Load() *Settings {
 	// godotenv does not overwrite existing env vars, matching pydantic-settings
 	// precedence (real environment wins over the file).
-	_ = godotenv.Load()
+	if err := godotenv.Load(); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		slog.Warn("load .env failed", "err", err)
+	}
 
 	return &Settings{
 		OIDCClientID:          env("WEBPROGRESS_OIDC_CLIENT_ID", ""),
@@ -123,23 +127,26 @@ func (s *Settings) RequireOIDC() error {
 
 // LogConfig logs the effective settings, masking sensitive values.
 func (s *Settings) LogConfig() {
-	log.Println("webprogress settings:")
-	log.Printf("  oidc_client_id = %s", s.OIDCClientID)
-	log.Printf("  oidc_client_secret = %s", mask(s.OIDCClientSecret))
-	log.Printf("  oidc_server_metadata_url = %s", s.OIDCServerMetadataURL)
-	log.Printf("  oidc_scope = %s", s.OIDCScope)
-	log.Printf("  base_url = %s", s.BaseURL)
-	log.Printf("  session_secret = %s", mask(s.SessionSecret))
-	log.Printf("  db_path = %s", s.DBPath)
-	log.Printf("  default_update_interval_seconds = %g", s.DefaultUpdateIntervalSeconds)
-	log.Printf("  redirect_uri = %s", s.RedirectURI())
-	log.Printf("  notify_channel = %s", s.NotifyChannel)
-	log.Printf("  notify_pushover_token = %s", mask(s.NotifyPushoverToken))
-	log.Printf("  notify_pushover_user = %s", mask(s.NotifyPushoverUser))
-	log.Printf("  notify_slack_webhook_url = %s", mask(s.NotifySlackWebhookURL))
-	log.Printf("  notify_webhook_url = %s", mask(s.NotifyWebhookURL))
-	log.Printf("  notify_webhook_header = %s", mask(s.NotifyWebhookHeader))
-	log.Printf("  notify_stall_seconds = %d", s.NotifyStallSeconds)
+	// One structured event (not one line per setting) so a log collector keeps
+	// the startup configuration together.
+	slog.Info("webprogress settings",
+		"oidc_client_id", s.OIDCClientID,
+		"oidc_client_secret", mask(s.OIDCClientSecret),
+		"oidc_server_metadata_url", s.OIDCServerMetadataURL,
+		"oidc_scope", s.OIDCScope,
+		"base_url", s.BaseURL,
+		"session_secret", mask(s.SessionSecret),
+		"db_path", s.DBPath,
+		"default_update_interval_seconds", s.DefaultUpdateIntervalSeconds,
+		"redirect_uri", s.RedirectURI(),
+		"notify_channel", s.NotifyChannel,
+		"notify_pushover_token", mask(s.NotifyPushoverToken),
+		"notify_pushover_user", mask(s.NotifyPushoverUser),
+		"notify_slack_webhook_url", mask(s.NotifySlackWebhookURL),
+		"notify_webhook_url", mask(s.NotifyWebhookURL),
+		"notify_webhook_header", mask(s.NotifyWebhookHeader),
+		"notify_stall_seconds", s.NotifyStallSeconds,
+	)
 }
 
 func mask(v string) string {

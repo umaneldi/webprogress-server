@@ -6,6 +6,7 @@
 package bus
 
 import (
+	"log/slog"
 	"sync"
 
 	"github.com/ydethe/webprogress/internal/models"
@@ -76,6 +77,7 @@ func (h *Hub) Publish(rp RoutedPayload) {
 		select {
 		case ch <- rp:
 		default:
+			slog.Warn("bus subscriber full, update dropped", "instance", rp.InstanceID, "user", rp.UserSub)
 		}
 	}
 }

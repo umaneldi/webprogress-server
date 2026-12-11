@@ -3,7 +3,7 @@ package notify
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"math"
 	"net/http"
 	"time"
@@ -178,7 +178,7 @@ func (d *Dispatcher) send(userSub string, cfg Config, msg Message) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := Send(ctx, d.client, cfg, msg); err != nil {
-			log.Printf("notify: %s notification for %s failed: %v", msg.Event, userSub, err)
+			slog.Error("notification failed", "event", msg.Event, "user", userSub, "err", err)
 		}
 	}()
 }

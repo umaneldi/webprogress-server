@@ -130,6 +130,10 @@ server-only image.
 Notes on the layout:
 
 - `cmd/webprogress/main.go` is the only entrypoint; everything else is under `internal/`.
+- Logging uses `log/slog` with a JSON handler on stdout (one object per line: `time`, `level`, `msg`
+  + attributes such as `user`, `remote`, `err`), set in `main`, so Vector/VictoriaLogs can ingest it with
+  `parse_json`. Log every warning/error with `slog.Warn`/`slog.Error` and structured attributes, not
+  formatted strings.
 - Web assets (`internal/server/web/templates/dashboard.html`, `internal/server/web/static/app.js`) are
   embedded via `go:embed`, so the binary is self-contained. The dashboard uses Tailwind via CDN.
 - The wire contract (`internal/models`) is the compatibility boundary with the Python client on `master`:

@@ -10,8 +10,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -157,12 +158,13 @@ func (a *Auth) Login(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}
-	session, _ := a.cookies.Get(r, sessionName)
+	session := a.session(r)
 	state := randomString()
 	nonce := randomString()
 	session.Values["oauth_state"] = state
 	session.Values["oauth_nonce"] = nonce
 	if err := session.Save(r, w); err != nil {
+		slog.Error("save session failed", "err", err)
 		http.Error(w, "session error", http.StatusInternalServerError)
 		return
 	}
@@ -177,31 +179,36 @@ func (a *Auth) Callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	session, _ := a.cookies.Get(r, sessionName)
+	session := a.session(r)
 
 	wantState, _ := session.Values["oauth_state"].(string)
 	if wantState == "" || r.URL.Query().Get("state") != wantState {
+		slog.Warn("oidc callback: invalid oauth state", "remote", r.RemoteAddr)
 		http.Error(w, "invalid oauth state", http.StatusBadRequest)
 		return
 	}
 
 	oauth2Token, err := a.oauth.Exchange(ctx, r.URL.Query().Get("code"))
 	if err != nil {
+		slog.Error("oidc callback: token exchange failed", "err", err)
 		http.Error(w, "token exchange failed", http.StatusBadGateway)
 		return
 	}
 	rawIDToken, ok := oauth2Token.Extra("id_token").(string)
 	if !ok {
+		slog.Error("oidc callback: no id_token in response")
 		http.Error(w, "no id_token in response", http.StatusBadGateway)
 		return
 	}
 	idToken, err := a.verifier.Verify(ctx, rawIDToken)
 	if err != nil {
+		slog.Error("oidc callback: id_token verification failed", "err", err)
 		http.Error(w, "id_token verification failed", http.StatusBadGateway)
 		return
 	}
 	wantNonce, _ := session.Values["oauth_nonce"].(string)
 	if idToken.Nonce != wantNonce {
+		slog.Warn("oidc callback: invalid id_token nonce", "remote", r.RemoteAddr)
 		http.Error(w, "invalid id_token nonce", http.StatusBadRequest)
 		return
 	}
@@ -213,12 +220,14 @@ func (a *Auth) Callback(w http.ResponseWriter, r *http.Request) {
 		PreferredUsername string `json:"preferred_username"`
 	}
 	if err := idToken.Claims(&claims); err != nil {
+		slog.Error("oidc callback: cannot read id_token claims", "err", err)
 		http.Error(w, "cannot read id_token claims", http.StatusBadGateway)
 		return
 	}
 	name := firstNonEmpty(claims.Name, claims.PreferredUsername, claims.Email, claims.Sub)
 
 	if err := a.store.UpsertUser(ctx, claims.Sub, claims.Email, name); err != nil {
+		slog.Error("oidc callback: cannot persist user", "err", err)
 		http.Error(w, "cannot persist user", http.StatusInternalServerError)
 		return
 	}
@@ -230,6 +239,7 @@ func (a *Auth) Callback(w http.ResponseWriter, r *http.Request) {
 	session.Values["email"] = claims.Email
 	session.Values["name"] = name
 	if err := session.Save(r, w); err != nil {
+		slog.Error("save session failed", "err", err)
 		http.Error(w, "session error", http.StatusInternalServerError)
 		return
 	}
@@ -244,9 +254,11 @@ func (a *Auth) Logout(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}
-	session, _ := a.cookies.Get(r, sessionName)
+	session := a.session(r)
 	session.Options.MaxAge = -1
-	_ = session.Save(r, w)
+	if err := session.Save(r, w); err != nil {
+		slog.Error("save session failed", "err", err)
+	}
 	http.Redirect(w, r, "/login", http.StatusFound)
 }
 
@@ -255,7 +267,7 @@ func (a *Auth) CurrentUser(r *http.Request) (User, bool) {
 	if a.noAuth {
 		return noAuthUser, true
 	}
-	session, _ := a.cookies.Get(r, sessionName)
+	session := a.session(r)
 	if auth, _ := session.Values["authenticated"].(bool); !auth {
 		return User{}, false
 	}
@@ -267,19 +279,23 @@ func (a *Auth) CurrentUser(r *http.Request) (User, bool) {
 
 // Flash stores a one-time message in the session, surfaced once by PopFlash.
 func (a *Auth) Flash(w http.ResponseWriter, r *http.Request, key, value string) {
-	session, _ := a.cookies.Get(r, sessionName)
+	session := a.session(r)
 	session.AddFlash(value, key)
-	_ = session.Save(r, w)
+	if err := session.Save(r, w); err != nil {
+		slog.Error("save session failed", "err", err)
+	}
 }
 
 // PopFlash returns and clears a one-time message stored under key.
 func (a *Auth) PopFlash(w http.ResponseWriter, r *http.Request, key string) string {
-	session, _ := a.cookies.Get(r, sessionName)
+	session := a.session(r)
 	flashes := session.Flashes(key)
 	if len(flashes) == 0 {
 		return ""
 	}
-	_ = session.Save(r, w)
+	if err := session.Save(r, w); err != nil {
+		slog.Error("save session failed", "err", err)
+	}
 	if v, ok := flashes[0].(string); ok {
 		return v
 	}
@@ -311,9 +327,20 @@ func randomString() string {
 	if _, err := rand.Read(b); err != nil {
 		// crypto/rand failures are not recoverable; surface loudly rather than
 		// issuing a predictable value.
-		log.Fatalf("crypto/rand failed: %v", err)
+		slog.Error("crypto/rand failed", "err", err)
+		os.Exit(1)
 	}
 	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// session returns the request's session. A cookie that fails to decode (e.g.
+// signed with a previous SESSION_SECRET) is logged and replaced by a fresh one.
+func (a *Auth) session(r *http.Request) *sessions.Session {
+	session, err := a.cookies.Get(r, sessionName)
+	if err != nil {
+		slog.Warn("invalid session cookie", "remote", r.RemoteAddr, "err", err)
+	}
+	return session
 }
 
 func firstNonEmpty(values ...string) string {

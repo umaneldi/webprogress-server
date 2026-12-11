@@ -15,6 +15,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -150,6 +151,7 @@ func (s *Store) ResolveToken(ctx context.Context, plaintext string) (string, boo
 	case errors.Is(err, sql.ErrNoRows):
 		return "", false
 	default:
+		slog.Error("resolve token failed", "err", err)
 		return "", false
 	}
 }
