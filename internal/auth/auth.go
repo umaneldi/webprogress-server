@@ -8,6 +8,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
@@ -91,7 +93,10 @@ func (a *Auth) NoAuth() bool { return a != nil && a.noAuth }
 
 // New builds an Auth by discovering the OIDC provider from its metadata URL.
 func New(ctx context.Context, cfg *config.Settings, store *storage.Store) (*Auth, error) {
-	issuer := strings.TrimSuffix(cfg.OIDCServerMetadataURL, "/.well-known/openid-configuration")
+	issuer, err := discoverIssuer(ctx, cfg.OIDCServerMetadataURL)
+	if err != nil {
+		return nil, err
+	}
 	provider, err := oidc.NewProvider(ctx, issuer)
 	if err != nil {
 		return nil, err
@@ -110,6 +115,39 @@ func New(ctx context.Context, cfg *config.Settings, store *storage.Store) (*Auth
 		},
 		verifier: provider.Verifier(&oidc.Config{ClientID: cfg.OIDCClientID}),
 	}, nil
+}
+
+// discoverIssuer reads the issuer advertised by the provider's discovery
+// document. The issuer must match the document byte-for-byte (go-oidc checks it
+// strictly), and providers differ on trailing slashes — Authentik's ends with
+// "/" — so it cannot be reliably derived by trimming the metadata URL.
+func discoverIssuer(ctx context.Context, metadataURL string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, metadataURL, nil)
+	if err != nil {
+		return "", fmt.Errorf("oidc metadata request: %w", err)
+	}
+	client := http.DefaultClient
+	if c, ok := ctx.Value(oauth2.HTTPClient).(*http.Client); ok && c != nil {
+		client = c
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("oidc metadata fetch: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("oidc metadata fetch %s: %s", metadataURL, resp.Status)
+	}
+	var doc struct {
+		Issuer string `json:"issuer"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		return "", fmt.Errorf("oidc metadata decode: %w", err)
+	}
+	if doc.Issuer == "" {
+		return "", fmt.Errorf("oidc metadata %s has no issuer", metadataURL)
+	}
+	return doc.Issuer, nil
 }
 
 // Login begins sign-in: it stashes a fresh state and nonce in the session and
