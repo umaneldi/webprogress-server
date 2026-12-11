@@ -89,6 +89,12 @@ CREATE TABLE IF NOT EXISTS notify_settings (
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
 	}
+	// CREATE TABLE IF NOT EXISTS is a no-op on an existing DB, so a read-only
+	// file (e.g. a bind mount owned by another uid) would otherwise only surface
+	// at the first login. Probe a real write now to fail fast at startup.
+	if err := s.checkWritable(); err != nil {
+		return fmt.Errorf("database is not writable (check file and directory ownership/permissions): %w", err)
+	}
 	// Columns added after the initial release; ADD COLUMN on an existing DB is a
 	// no-op we tolerate (SQLite reports a duplicate-column error we ignore).
 	return s.addColumns(
@@ -261,4 +267,15 @@ func randomToken() (string, error) {
 		return "", fmt.Errorf("generate token: %w", err)
 	}
 	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// checkWritable performs a real write that leaves the data untouched: it
+// rewrites the header's user_version with its current value.
+func (s *Store) checkWritable() error {
+	var v int
+	if err := s.db.QueryRow("PRAGMA user_version").Scan(&v); err != nil {
+		return err
+	}
+	_, err := s.db.Exec(fmt.Sprintf("PRAGMA user_version = %d", v))
+	return err
 }
